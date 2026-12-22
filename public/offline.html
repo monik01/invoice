@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f172a" />
+    <title>Offline — K.C. Patel Building Material Supply</title>
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --card: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --btn-bg: #0f172a;
+        --btn-text: #ffffff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #020617;
+          --card: #0f172a;
+          --border: #1e293b;
+          --text: #f1f5f9;
+          --muted: #94a3b8;
+          --btn-bg: #f1f5f9;
+          --btn-text: #0f172a;
+        }
+      }
+      html.dark {
+        --bg: #020617;
+        --card: #0f172a;
+        --border: #1e293b;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --btn-bg: #f1f5f9;
+        --btn-text: #0f172a;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      .card {
+        width: 100%;
+        max-width: 380px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 32px 24px;
+        text-align: center;
+      }
+      .logo {
+        width: 88px;
+        height: 88px;
+        border-radius: 20px;
+        object-fit: contain;
+        margin: 0 auto 16px;
+        display: block;
+        background: #fff6e8;
+        padding: 6px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 20px;
+        font-weight: 700;
+      }
+      p {
+        margin: 0 0 24px;
+        font-size: 14px;
+        line-height: 1.5;
+        color: var(--muted);
+      }
+      button {
+        width: 100%;
+        padding: 12px 16px;
+        border: 0;
+        border-radius: 10px;
+        background: var(--btn-bg);
+        color: var(--btn-text);
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:active { opacity: 0.9; }
+      .sub {
+        margin-top: 12px;
+        margin-bottom: 0;
+        font-size: 12px;
+      }
+    </style>
+    <script>
+      try {
+        if (localStorage.getItem('kcp_theme') === 'dark') {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+      window.addEventListener('online', function () {
+        window.location.reload();
+      });
+    </script>
+  </head>
+  <body>
+    <main class="card">
+      <img class="logo" src="/pwa-192x192.png" alt="K.C. Patel logo" />
+      <h1>You're currently offline</h1>
+      <p>
+        K.C. Patel Building Material Supply needs an internet connection to sync live invoices and customer balances. Please reconnect and try again.
+      </p>
+      <button type="button" onclick="window.location.reload()">Try Again</button>
+      <p class="sub">This page will reload automatically once your connection returns.</p>
+    </main>
+  </body>
+</html>

@@ -12,26 +12,33 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        injectRegister: null,
+        manifestFilename: 'manifest.webmanifest',
         includeAssets: [
+          'offline.html',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'assets/template/invoice_base.png',
           'assets/template/ganesh_logo.png',
           'assets/template/kc_patel_badge.png',
           'assets/template/watermarks.png',
+          'assets/template/thank_you.png',
         ],
         manifest: {
           id: '/',
-          name: 'Kirit.C.Patel. Building Material Billing',
-          short_name: 'KCP Billing',
-          description: 'Invoice management system for building material supply with exact A4 PDF templates, Gujarati & English support, payments, reports, and WhatsApp sharing.',
+          name: 'K.C. Patel Building Material Supply',
+          short_name: 'K.C. Patel',
+          description: 'Invoice management system for K.C. Patel Building Material Supply with exact A4 PDF templates, Gujarati & English support, payments, reports, and WhatsApp sharing.',
           theme_color: '#0f172a',
           background_color: '#f8fafc',
           display: 'standalone',
           orientation: 'any',
           start_url: '/',
           scope: '/',
+          lang: 'en',
+          categories: ['business', 'finance', 'productivity'],
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -55,8 +62,13 @@ export default defineConfig(() => {
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,webmanifest}'],
           globIgnores: ['**/assets/aistudio/**', '**/assets/template/invoice_ref.png'],
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true,
+          navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/api\//, /^\/offline\.html$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -91,6 +103,7 @@ export default defineConfig(() => {
         devOptions: {
           enabled: true,
           type: 'module',
+          navigateFallback: '/index.html',
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
