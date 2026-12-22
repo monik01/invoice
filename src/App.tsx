@@ -1,5 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import {
   AlertCircle,
@@ -30,7 +37,15 @@ import { PaymentsView } from './components/PaymentsView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
+import {
+  auth,
+  db,
+  formatAuthError,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+  type AuthErrorDetails,
+} from './firebase';
 import { translations } from './i18n';
 import {
   cancelInvoiceRecord,
@@ -65,6 +80,8 @@ import {
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<AuthErrorDetails | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
 
   const [activePage, setActivePage] = useState<NavPage>('dashboard');
@@ -132,12 +149,15 @@ export default function App() {
     }
   };
 
-  // Auth listener
+  // Auth listener & redirect sign-in result (for mobile/PWA fallback)
   useEffect(() => {
+    let active = true;
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
-      if (!nextUser) {
+      if (nextUser) {
+        setAuthError(null);
+      } else {
         setCustomers([]);
         setMaterials([]);
         setInvoices([]);
@@ -145,7 +165,24 @@ export default function App() {
         setSettings({ ...DEFAULT_SETTINGS, ownerId: '' });
       }
     });
-    return unsub;
+
+    void getRedirectResult(auth)
+      .then((result) => {
+        if (!active || !result?.user) return;
+        setAuthError(null);
+        notify('Signed in successfully.');
+      })
+      .catch((err) => {
+        if (!active) return;
+        const details = formatAuthError(err);
+        setAuthError(details);
+        notify(details.message, 'err');
+      });
+
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   // Load owner settings & attach scoped Firestore listeners once authenticated
@@ -224,14 +261,55 @@ export default function App() {
     };
   }, [authReady, user]);
 
-  const handleSignIn = async (): Promise<boolean> => {
+  const handleRedirectSignIn = async (): Promise<boolean> => {
+    setAuthError(null);
+    setSigningIn(true);
     try {
-      await signInWithPopup(auth, googleProvider);
-      notify('Signed in successfully.');
+      await signInWithRedirect(auth, googleProvider);
       return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sign-in cancelled.';
-      notify(msg, 'err');
+      const details = formatAuthError(err);
+      setAuthError(details);
+      setMobileMenuOpen(false);
+      notify(details.message, 'err');
+      setSigningIn(false);
+      return false;
+    }
+  };
+
+  const handleSignIn = async (): Promise<boolean> => {
+    if (signingIn) return false;
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      setAuthError(null);
+      setMobileMenuOpen(false);
+      notify('Signed in successfully.');
+      setSigningIn(false);
+      return true;
+    } catch (err) {
+      const details = formatAuthError(err);
+      if (
+        details.code === 'auth/popup-blocked' ||
+        details.code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return true;
+        } catch (redirectErr) {
+          const redirectDetails = formatAuthError(redirectErr);
+          setAuthError(redirectDetails);
+          setMobileMenuOpen(false);
+          notify(redirectDetails.message, 'err');
+          setSigningIn(false);
+          return false;
+        }
+      }
+      setAuthError(details);
+      setMobileMenuOpen(false);
+      notify(details.message, 'err');
+      setSigningIn(false);
       return false;
     }
   };
@@ -452,8 +530,9 @@ export default function App() {
           ) : (
             <button
               type="button"
+              disabled={signingIn}
               onClick={() => void handleSignIn()}
-              className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white dark:text-slate-900 bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white rounded-lg transition-colors"
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white dark:text-slate-900 bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-60 rounded-lg transition-colors"
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>{t.common.signInGoogle}</span>
@@ -514,8 +593,9 @@ export default function App() {
               ) : (
                 <button
                   type="button"
+                  disabled={signingIn}
                   onClick={() => void handleSignIn()}
-                  className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white dark:text-slate-900 bg-slate-900 dark:bg-slate-100 rounded-lg"
+                  className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white dark:text-slate-900 bg-slate-900 dark:bg-slate-100 disabled:opacity-60 rounded-lg"
                 >
                   <LogIn className="w-3.5 h-3.5" />
                   <span>{t.common.signInGoogle}</span>
@@ -586,19 +666,54 @@ export default function App() {
         {/* Main Viewport */}
         <main className="flex-1 p-4 sm:p-6 max-w-[1400px] w-full mx-auto space-y-5 no-print">
           {authReady && !user && (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300">
-                <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                <span>{t.common.signedOutNotice}</span>
+            <div className="space-y-2.5">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300">
+                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>{t.common.signedOutNotice}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={signingIn}
+                  onClick={() => void handleSignIn()}
+                  className="flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900 bg-slate-900 dark:bg-slate-100 rounded-lg hover:bg-slate-800 dark:hover:bg-white disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>{t.common.signInGoogle}</span>
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleSignIn()}
-                className="flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900 bg-slate-900 dark:bg-slate-100 rounded-lg hover:bg-slate-800 dark:hover:bg-white whitespace-nowrap shrink-0"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>{t.common.signInGoogle}</span>
-              </button>
+
+              {authError && (
+                <div className="bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-red-800 dark:text-red-300">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>Sign-in error ({authError.code})</span>
+                    </div>
+                    <p className="text-xs text-red-700 dark:text-red-200 break-words">{authError.message}</p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {authError.canTryRedirect && (
+                      <button
+                        type="button"
+                        disabled={signingIn}
+                        onClick={() => void handleRedirectSignIn()}
+                        className="px-3 py-1.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 disabled:opacity-60 rounded-lg whitespace-nowrap"
+                      >
+                        Try redirect sign-in
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setAuthError(null)}
+                      aria-label="Dismiss sign-in error"
+                      className="p-1 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 rounded-md"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

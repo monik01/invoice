@@ -12,6 +12,78 @@ export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+export interface AuthErrorDetails {
+  code: string;
+  message: string;
+  canTryRedirect: boolean;
+}
+
+export function formatAuthError(error: unknown): AuthErrorDetails {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : '';
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  switch (code) {
+    case 'auth/unauthorized-domain':
+      return {
+        code,
+        message: `This domain (${host}) is not authorized in Firebase. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains.`,
+        canTryRedirect: false,
+      };
+    case 'auth/popup-blocked':
+      return {
+        code,
+        message: 'Sign-in popup was blocked by your browser. Tap "Try redirect sign-in" below.',
+        canTryRedirect: true,
+      };
+    case 'auth/popup-closed-by-user':
+      return {
+        code,
+        message: 'Sign-in popup closed before finishing. On phones, tap "Try redirect sign-in" below if this keeps happening.',
+        canTryRedirect: true,
+      };
+    case 'auth/cancelled-popup-request':
+      return {
+        code,
+        message: 'Another sign-in request interrupted this one. Please try again.',
+        canTryRedirect: true,
+      };
+    case 'auth/operation-not-supported-in-this-environment':
+      return {
+        code,
+        message: 'Popup sign-in is not supported in this browser or app view. Tap "Try redirect sign-in" or open in Chrome.',
+        canTryRedirect: true,
+      };
+    case 'auth/web-storage-unsupported':
+      return {
+        code,
+        message: 'Browser cookies or storage are blocked. Enable cookies/storage and open the site directly in Chrome.',
+        canTryRedirect: false,
+      };
+    case 'auth/network-request-failed':
+      return {
+        code,
+        message: 'Network error while connecting to Google sign-in. Check your internet connection and try again.',
+        canTryRedirect: false,
+      };
+    case 'auth/internal-error':
+      return {
+        code,
+        message: 'Google sign-in hit a temporary error. Tap "Try redirect sign-in" or open the app in Chrome.',
+        canTryRedirect: true,
+      };
+    default:
+      return {
+        code: code || 'auth/unknown',
+        message: rawMessage || 'Could not sign in with Google.',
+        canTryRedirect: true,
+      };
+  }
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
