@@ -1,0 +1,6 @@
+{
+  "name": "Kirit.C.Patel. Billing",
+  "description": "Building material supply invoice management system for Kirit.C.Patel. with exact A4 PDF invoice template, Gujarati and English support, payment tracking, reports, and WhatsApp sharing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,168 @@
+{
+  "entities": {
+    "BusinessSettings": {
+      "title": "BusinessSettings",
+      "description": "Owner profile and business configuration for invoices and branding.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "headerMantra": { "type": "string", "maxLength": 80 },
+        "businessSubtitle": { "type": "string", "maxLength": 120 },
+        "tagline": { "type": "string", "maxLength": 200 },
+        "mobile": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 300 },
+        "gstin": { "type": "string", "maxLength": 30 },
+        "signatureText": { "type": "string", "maxLength": 80 },
+        "signatureImageUrl": { "type": "string", "maxLength": 500 },
+        "logoLeftUrl": { "type": "string", "maxLength": 500 },
+        "logoRightUrl": { "type": "string", "maxLength": 500 },
+        "invoicePrefix": { "type": "string", "maxLength": 20 },
+        "nextInvoiceNumber": { "type": "number" },
+        "defaultLanguage": { "type": "string", "enum": ["en", "gu"] },
+        "defaultPaymentTerms": { "type": "string", "maxLength": 300 },
+        "defaultTaxPercent": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "businessName", "invoicePrefix", "nextInvoiceNumber", "defaultLanguage", "defaultTaxPercent", "createdAt", "updatedAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Building material supply customer ledger record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "mobile": { "type": "string", "maxLength": 25 },
+        "address": { "type": "string", "maxLength": 300 },
+        "villageOrCity": { "type": "string", "maxLength": 100 },
+        "gstin": { "type": "string", "maxLength": 30 },
+        "totalPurchases": { "type": "number" },
+        "totalPaid": { "type": "number" },
+        "balanceDue": { "type": "number" },
+        "invoiceCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "mobile", "address", "villageOrCity", "gstin", "totalPurchases", "totalPaid", "balanceDue", "invoiceCount", "createdAt", "updatedAt"]
+    },
+    "Material": {
+      "title": "Material",
+      "description": "Building material catalog entry with default unit and rate.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "nameGu": { "type": "string", "maxLength": 120 },
+        "defaultUnit": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "defaultRate": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "nameGu", "defaultUnit", "defaultRate", "isActive", "createdAt", "updatedAt"]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "Customer sales invoice with line items, calculations, delivery info, and payment state.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "invoiceNumberNumeric": { "type": "number" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerMobile": { "type": "string", "maxLength": 25 },
+        "customerAddress": { "type": "string", "maxLength": 300 },
+        "customerVillage": { "type": "string", "maxLength": 100 },
+        "customerGstin": { "type": "string", "maxLength": 30 },
+        "invoiceDate": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "deliveryDate": { "type": "string", "maxLength": 20 },
+        "deliveryLocation": { "type": "string", "maxLength": 200 },
+        "vehicleNumber": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 500 },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "discount": { "type": "number" },
+        "additionalCharges": { "type": "number" },
+        "transportCharges": { "type": "number" },
+        "taxPercent": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "balanceDue": { "type": "number" },
+        "paymentStatus": { "type": "string", "enum": ["paid", "partially_paid", "unpaid", "cancelled"] },
+        "status": { "type": "string", "enum": ["active", "cancelled"] },
+        "cancelReason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "invoiceNumber", "invoiceNumberNumeric", "customerId", "customerName",
+        "customerMobile", "customerAddress", "customerVillage", "customerGstin",
+        "invoiceDate", "deliveryDate", "deliveryLocation", "vehicleNumber", "description",
+        "items", "subtotal", "discount", "additionalCharges", "transportCharges",
+        "taxPercent", "taxAmount", "grandTotal", "amountPaid", "balanceDue",
+        "paymentStatus", "status", "cancelReason", "createdAt", "updatedAt"
+      ]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Payment transaction recorded against an invoice.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "amount": { "type": "number" },
+        "paymentDate": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "method": { "type": "string", "enum": ["cash", "upi", "bank_transfer", "other"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "invoiceId", "invoiceNumber", "customerId", "customerName", "amount", "paymentDate", "method", "notes", "createdAt", "updatedAt"]
+    },
+    "InvoiceNumberLock": {
+      "title": "InvoiceNumberLock",
+      "description": "Atomic lock document preventing duplicate invoice numbers per owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "invoiceId", "invoiceNumber", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/BusinessSettings" },
+      "description": "Per-owner business settings and invoice numbering state."
+    },
+    "/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customer directory and aggregated purchase/balance metrics."
+    },
+    "/materials/{materialId}": {
+      "schema": { "$ref": "#/entities/Material" },
+      "description": "Catalog of building materials with default unit and rate."
+    },
+    "/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/Invoice" },
+      "description": "Sales invoices with line items, totals, and cancellation audit."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Payment receipts linked to invoices and customers."
+    },
+    "/invoiceNumbers/{lockId}": {
+      "schema": { "$ref": "#/entities/InvoiceNumberLock" },
+      "description": "Immutable unique invoice number locks preventing duplicates."
+    }
+  }
+}
