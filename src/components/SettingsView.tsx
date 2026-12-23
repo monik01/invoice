@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Loader2, Moon, RotateCcw, Sun, Upload } from 'lucide-react';
 import { translations } from '../i18n';
 import { uploadBusinessImage, type BackupBundle } from '../services/db';
@@ -25,6 +25,7 @@ interface SettingsViewProps {
   onChangeLanguage: (lang: Language) => void;
   onSaveSettings: (updates: Omit<BusinessSettings, 'ownerId' | 'createdAt' | 'updatedAt'>) => Promise<void>;
   onRestoreBackup: (bundle: BackupBundle) => Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -39,6 +40,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onChangeLanguage,
   onSaveSettings,
   onRestoreBackup,
+  onDirtyChange,
 }) => {
   const t = translations[language];
   const [form, setForm] = useState<Omit<BusinessSettings, 'ownerId' | 'createdAt' | 'updatedAt'>>({
@@ -64,6 +66,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [uploading, setUploading] = useState<string | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [pendingRestore, setPendingRestore] = useState<BackupBundle | null>(null);
+  const [restoring, setRestoring] = useState(false);
+
+  const savedSnapshotRef = useRef(JSON.stringify(form));
+  const isDirty = useMemo(() => JSON.stringify(form) !== savedSnapshotRef.current, [form]);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty]);
 
   const handleUpload = async (file: File | undefined, kind: 'logoLeft' | 'logoRight' | 'signature') => {
     if (!file) return;
@@ -92,6 +119,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setMessage('');
     try {
       await onSaveSettings(form);
+      savedSnapshotRef.current = JSON.stringify(form);
+      onDirtyChange?.(false);
       onChangeLanguage(form.defaultLanguage);
       setMessage(t.settings.savedMessage);
     } catch (err) {
@@ -125,10 +154,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.invoices)) {
         throw new Error('Invalid backup file format.');
       }
-      await onRestoreBackup(parsed);
+      setPendingRestore(parsed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to read backup file.');
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingRestore || restoring) return;
+    setRestoring(true);
+    setError('');
+    setMessage('');
+    try {
+      await onRestoreBackup(pendingRestore);
+      setPendingRestore(null);
       setMessage('Backup restored successfully.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to restore backup.');
+    } finally {
+      setRestoring(false);
     }
   };
 
@@ -345,10 +389,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <label className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-800 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
             <Upload className="w-4 h-4" />
             <span>{t.settings.restoreBackup}</span>
-            <input type="file" accept=".json,application/json" className="hidden" onChange={(e) => void handleRestoreFile(e.target.files?.[0])} />
+            <input
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                void handleRestoreFile(e.target.files?.[0]);
+                e.target.value = '';
+              }}
+            />
           </label>
         </div>
       </section>
+
+      {pendingRestore && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Confirm Backup Restore</h3>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              This will restore {pendingRestore.customers?.length || 0} customers, {pendingRestore.materials?.length || 0} materials, {pendingRestore.invoices?.length || 0} invoices, and {pendingRestore.payments?.length || 0} payment records. Download a fresh backup of your current data first if you have unsaved records.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => setPendingRestore(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                {t.common.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => void handleConfirmRestore()}
+                className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-amber-600 rounded-lg hover:bg-amber-700 disabled:opacity-60"
+              >
+                {restoring && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Restore Backup</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

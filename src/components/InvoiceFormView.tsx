@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, Loader2, Plus, Share2, Trash2 } from 'lucide-react';
 import { translations } from '../i18n';
 import type { CreateInvoiceInput } from '../services/db';
@@ -12,7 +12,15 @@ import {
   type Material,
   type PaymentMethod,
 } from '../types';
-import { computeInvoiceTotals, formatINR, generateSafeId, round2, todayISO } from '../utils/format';
+import {
+  computeInvoiceTotals,
+  formatINR,
+  generateIdempotencyKey,
+  generateSafeId,
+  mulQtyRate,
+  todayISO,
+  toPaise,
+} from '../utils/format';
 
 interface InvoiceFormViewProps {
   settings: BusinessSettings;
@@ -28,6 +36,7 @@ interface InvoiceFormViewProps {
   ) => Promise<void>;
   onPreviewDraft: (draft: Invoice) => void;
   onCancelEdit: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const makeEmptyRow = (): InvoiceLineItem => ({
@@ -49,6 +58,7 @@ export const InvoiceFormView: React.FC<InvoiceFormViewProps> = ({
   onSaveEdit,
   onPreviewDraft,
   onCancelEdit,
+  onDirtyChange,
 }) => {
   const t = translations[language];
   const isEditing = Boolean(editingInvoice);
@@ -89,6 +99,90 @@ export const InvoiceFormView: React.FC<InvoiceFormViewProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const submittingRef = useRef(false);
+  const idempotencyKeyRef = useRef(generateIdempotencyKey('inv'));
+
+  const initialSnapshotRef = useRef(
+    JSON.stringify({
+      customerName: editingInvoice?.customerName || '',
+      customerMobile: editingInvoice?.customerMobile || '',
+      customerAddress: editingInvoice?.customerAddress || '',
+      customerVillage: editingInvoice?.customerVillage || '',
+      customerGstin: editingInvoice?.customerGstin || '',
+      deliveryLocation: editingInvoice?.deliveryLocation || '',
+      vehicleNumber: editingInvoice?.vehicleNumber || '',
+      description: editingInvoice?.description || '',
+      items: (editingInvoice?.items?.length ? editingInvoice.items : []).map((x) => ({
+        name: x.name,
+        quantity: x.quantity,
+        unit: x.unit,
+        rate: x.rate,
+      })),
+      discount: editingInvoice?.discount ?? 0,
+      additionalCharges: editingInvoice?.additionalCharges ?? 0,
+      transportCharges: editingInvoice?.transportCharges ?? 0,
+      taxPercent: editingInvoice ? editingInvoice.taxPercent : settings.defaultTaxPercent || 0,
+      amountPaid: editingInvoice?.amountPaid ?? 0,
+    }),
+  );
+
+  const isDirty = useMemo(() => {
+    const currentItems = items
+      .filter((x) => x.name.trim().length > 0 || x.rate > 0 || x.quantity !== 1)
+      .map((x) => ({ name: x.name, quantity: x.quantity, unit: x.unit, rate: x.rate }));
+    const currentSnapshot = JSON.stringify({
+      customerName,
+      customerMobile,
+      customerAddress,
+      customerVillage,
+      customerGstin,
+      deliveryLocation,
+      vehicleNumber,
+      description,
+      items: currentItems,
+      discount,
+      additionalCharges,
+      transportCharges,
+      taxPercent,
+      amountPaid,
+    });
+    return currentSnapshot !== initialSnapshotRef.current;
+  }, [
+    customerName,
+    customerMobile,
+    customerAddress,
+    customerVillage,
+    customerGstin,
+    deliveryLocation,
+    vehicleNumber,
+    description,
+    items,
+    discount,
+    additionalCharges,
+    transportCharges,
+    taxPercent,
+    amountPaid,
+  ]);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty]);
 
   const totals = useMemo(
     () =>
@@ -130,7 +224,7 @@ export const InvoiceFormView: React.FC<InvoiceFormViewProps> = ({
           name: language === 'gu' && mat.nameGu ? mat.nameGu : mat.name,
           unit: mat.defaultUnit || 'Brass',
           rate,
-          amount: round2((Number(row.quantity) || 0) * rate),
+          amount: mulQtyRate(Number(row.quantity) || 0, rate),
         };
       }),
     );
@@ -141,7 +235,7 @@ export const InvoiceFormView: React.FC<InvoiceFormViewProps> = ({
       prev.map((row) => {
         if (row.id !== rowId) return row;
         const next = { ...row, ...patch };
-        next.amount = round2((Number(next.quantity) || 0) * (Number(next.rate) || 0));
+        next.amount = mulQtyRate(Number(next.quantity) || 0, Number(next.rate) || 0);
         return next;
       }),
     );
@@ -179,6 +273,7 @@ export const InvoiceFormView: React.FC<InvoiceFormViewProps> = ({
   });
 
   const handleSubmit = async (openShareAfter: boolean) => {
+    if (submittingRef.current) return;
     setError('');
     if (!customerName.trim()) {
       setError('Please enter or select a customer name.');
@@ -193,7 +288,12 @@ export const InvoiceFormView: React.FC<InvoiceFormViewProps> = ({
       setError('Please enter an invoice number.');
       return;
     }
+    if (!isEditing && toPaise(amountPaid) > toPaise(totals.grandTotal)) {
+      setError(`Initial amount paid cannot exceed grand total (${formatINR(totals.grandTotal)}).`);
+      return;
+    }
 
+    submittingRef.current = true;
     setSaving(true);
     try {
       if (isEditing && editingInvoice) {
@@ -223,6 +323,7 @@ export const InvoiceFormView: React.FC<InvoiceFormViewProps> = ({
         const numeric = parseInt(invoiceNumber.replace(/\D/g, ''), 10) || settings.nextInvoiceNumber || 1;
         await onSaveCreate(
           {
+            idempotencyKey: idempotencyKeyRef.current,
             invoiceNumber,
             invoiceNumberNumeric: numeric,
             customerMode,
@@ -248,13 +349,15 @@ export const InvoiceFormView: React.FC<InvoiceFormViewProps> = ({
           openShareAfter,
         );
       }
+      onDirtyChange?.(false);
     } catch (err) {
       if (err instanceof Error && err.message === 'DUPLICATE_INVOICE_NUMBER') {
         setError(t.invoiceForm.duplicateError);
       } else {
-        setError(err instanceof Error ? err.message : 'Unable to save invoice.');
+        setError(err instanceof Error ? err.message : 'Unable to save invoice. Your entries have been kept.');
       }
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   };

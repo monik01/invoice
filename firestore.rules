@@ -72,7 +72,7 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'ownerId', 'name', 'mobile', 'address', 'villageOrCity', 'gstin',
-        'totalPurchases', 'totalPaid', 'balanceDue', 'invoiceCount',
+        'totalPurchases', 'totalPaid', 'balanceDue', 'invoiceCount', 'isArchived',
         'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
@@ -86,6 +86,7 @@ service cloud.firestore {
       && data.totalPaid is number && data.totalPaid >= 0
       && data.balanceDue is number && data.balanceDue >= 0
       && data.invoiceCount is number && data.invoiceCount >= 0
+      && (!('isArchived' in data) || data.isArchived is bool)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -166,7 +167,9 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'ownerId', 'invoiceId', 'invoiceNumber', 'customerId', 'customerName',
-        'amount', 'paymentDate', 'method', 'notes', 'createdAt', 'updatedAt'
+        'amount', 'paymentDate', 'method', 'notes',
+        'entryType', 'status', 'voidReason', 'voidedAt',
+        'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
       && data.ownerId == request.auth.uid
@@ -178,6 +181,10 @@ service cloud.firestore {
       && data.paymentDate is string && data.paymentDate.size() >= 8 && data.paymentDate.size() <= 20
       && data.method is string && data.method in ['cash', 'upi', 'bank_transfer', 'other']
       && data.notes is string && data.notes.size() <= 300
+      && (!('entryType' in data) || (data.entryType is string && data.entryType in ['payment', 'refund']))
+      && (!('status' in data) || (data.status is string && data.status in ['active', 'voided']))
+      && isOptString(data, 'voidReason', 300)
+      && (!('voidedAt' in data) || data.voidedAt is timestamp)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -236,7 +243,10 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'mobile', 'address', 'villageOrCity', 'gstin', 'updatedAt'
+            'name', 'mobile', 'address', 'villageOrCity', 'gstin', 'isArchived', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'isArchived', 'updatedAt'
           ]) ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'totalPurchases', 'totalPaid', 'balanceDue', 'invoiceCount', 'updatedAt'
@@ -305,7 +315,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 5. Payments History
+    // 5. Payments History (non-destructive audit trail: void instead of hard-delete)
     match /payments/{paymentId} {
       allow get: if isValidId(paymentId) && isOwnerData(existing());
       allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
@@ -319,15 +329,24 @@ service cloud.firestore {
         && isValidId(paymentId)
         && isVerified()
         && existing().ownerId == request.auth.uid
+        && (!('status' in existing()) || existing().status == 'active')
         && incoming().ownerId == existing().ownerId
         && incoming().invoiceId == existing().invoiceId
         && incoming().customerId == existing().customerId
+        && incoming().amount == existing().amount
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'amount', 'paymentDate', 'method', 'notes', 'updatedAt'
-        ]);
-      allow delete: if isValidId(paymentId) && isVerified() && existing().ownerId == request.auth.uid;
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'paymentDate', 'method', 'notes', 'updatedAt'
+          ]) ||
+          (incoming().status == 'voided'
+            && incoming().voidedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'voidReason', 'voidedAt', 'updatedAt'
+            ]))
+        );
+      allow delete: if false;
     }
 
     // 6. Invoice Number Duplicate Prevention Locks (UID-namespaced & immutable)

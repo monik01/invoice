@@ -42,6 +42,7 @@
         "totalPaid": { "type": "number" },
         "balanceDue": { "type": "number" },
         "invoiceCount": { "type": "number" },
+        "isArchived": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -121,6 +122,10 @@
         "paymentDate": { "type": "string", "minLength": 8, "maxLength": 20 },
         "method": { "type": "string", "enum": ["cash", "upi", "bank_transfer", "other"] },
         "notes": { "type": "string", "maxLength": 300 },
+        "entryType": { "type": "string", "enum": ["payment", "refund"] },
+        "status": { "type": "string", "enum": ["active", "voided"] },
+        "voidReason": { "type": "string", "maxLength": 300 },
+        "voidedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

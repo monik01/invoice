@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Share2, Trash2, Wallet } from 'lucide-react';
+import { Ban, Loader2, Search, Share2, Wallet } from 'lucide-react';
 import { translations } from '../i18n';
 import type { Invoice, Language, PaymentRecord } from '../types';
-import { formatDateDisplay, formatINR } from '../utils/format';
+import { formatDateDisplay, formatINR, fromPaise, toPaise } from '../utils/format';
 
 interface PaymentsViewProps {
   mode: 'payments' | 'outstanding';
@@ -10,7 +10,7 @@ interface PaymentsViewProps {
   payments: PaymentRecord[];
   language: Language;
   onRecordPayment: (invoice: Invoice) => void;
-  onDeletePayment: (payment: PaymentRecord) => Promise<void>;
+  onVoidPayment: (payment: PaymentRecord, reason: string) => Promise<void>;
   onPreviewInvoice: (invoice: Invoice, mode?: 'preview' | 'whatsapp') => void;
 }
 
@@ -20,16 +20,20 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   payments,
   language,
   onRecordPayment,
-  onDeletePayment,
+  onVoidPayment,
   onPreviewInvoice,
 }) => {
   const t = translations[language];
   const [search, setSearch] = useState('');
+  const [voidTarget, setVoidTarget] = useState<PaymentRecord | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [voidBusy, setVoidBusy] = useState(false);
+  const [voidError, setVoidError] = useState('');
 
   const outstandingInvoices = useMemo(
     () =>
       invoices
-        .filter((i) => i.status === 'active' && i.balanceDue > 0)
+        .filter((i) => i.status === 'active' && toPaise(i.balanceDue) > 0)
         .filter((i) => {
           const q = search.trim().toLowerCase();
           if (!q) return true;
@@ -39,7 +43,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             i.customerMobile.toLowerCase().includes(q)
           );
         })
-        .sort((a, b) => b.balanceDue - a.balanceDue),
+        .sort((a, b) => toPaise(b.balanceDue) - toPaise(a.balanceDue)),
     [invoices, search],
   );
 
@@ -52,15 +56,39 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           return (
             p.invoiceNumber.toLowerCase().includes(q) ||
             p.customerName.toLowerCase().includes(q) ||
-            p.notes.toLowerCase().includes(q)
+            p.notes.toLowerCase().includes(q) ||
+            (p.voidReason || '').toLowerCase().includes(q)
           );
         })
         .sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || '')),
     [payments, search],
   );
 
-  const totalOutstanding = outstandingInvoices.reduce((s, i) => s + i.balanceDue, 0);
-  const totalCollected = filteredPayments.reduce((s, p) => s + p.amount, 0);
+  const totalOutstanding = fromPaise(
+    outstandingInvoices.reduce((s, i) => s + toPaise(i.balanceDue), 0),
+  );
+  const totalCollected = fromPaise(
+    filteredPayments.reduce((s, p) => {
+      if (p.status === 'voided') return s;
+      const amt = toPaise(p.amount);
+      return p.entryType === 'refund' ? s - amt : s + amt;
+    }, 0),
+  );
+
+  const handleConfirmVoid = async () => {
+    if (!voidTarget || voidBusy) return;
+    setVoidBusy(true);
+    setVoidError('');
+    try {
+      await onVoidPayment(voidTarget, voidReason.trim() || 'Voided by user');
+      setVoidTarget(null);
+      setVoidReason('');
+    } catch (err) {
+      setVoidError(err instanceof Error ? err.message : 'Unable to void transaction.');
+    } finally {
+      setVoidBusy(false);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -72,7 +100,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
             {mode === 'outstanding'
               ? `${outstandingInvoices.length} invoices · ${formatINR(totalOutstanding)} due`
-              : `${filteredPayments.length} receipts · ${formatINR(totalCollected)} collected`}
+              : `${filteredPayments.length} records · ${formatINR(totalCollected)} net collected`}
           </p>
         </div>
       </div>
@@ -181,7 +209,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             </section>
           )}
 
-          {/* Complete Payment History */}
+          {/* Complete Non-Destructive Payment & Refund Audit History */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             {filteredPayments.length === 0 ? (
               <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">{t.common.noData}</div>
@@ -200,35 +228,116 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredPayments.map((p) => (
-                      <tr key={p.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/60 transition-colors">
-                        <td className="px-5 py-3 text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                          {formatDateDisplay(p.paymentDate)}
-                        </td>
-                        <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100 tabular-nums">{p.invoiceNumber}</td>
-                        <td className="px-4 py-3 text-slate-800 dark:text-slate-200">{p.customerName}</td>
-                        <td className="px-4 py-3 text-slate-600 dark:text-slate-400">{t.payments.methods[p.method]}</td>
-                        <td className="px-4 py-3 text-slate-500 dark:text-slate-400 hidden md:table-cell max-w-[200px] truncate">{p.notes || '—'}</td>
-                        <td className="px-4 py-3 text-right font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums whitespace-nowrap">
-                          {formatINR(p.amount)}
-                        </td>
-                        <td className="px-5 py-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => void onDeletePayment(p)}
-                            title={t.common.delete}
-                            className="p-1.5 text-slate-400 hover:text-red-700 dark:hover:text-red-400 rounded hover:bg-red-50 dark:hover:bg-red-950/50"
+                    {filteredPayments.map((p) => {
+                      const isVoided = p.status === 'voided';
+                      const isRefund = p.entryType === 'refund';
+                      return (
+                        <tr
+                          key={p.id}
+                          className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/60 transition-colors ${isVoided ? 'opacity-60' : ''}`}
+                        >
+                          <td className="px-5 py-3 text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                            {formatDateDisplay(p.paymentDate)}
+                          </td>
+                          <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100 tabular-nums">{p.invoiceNumber}</td>
+                          <td className="px-4 py-3 text-slate-800 dark:text-slate-200">{p.customerName}</td>
+                          <td className="px-4 py-3 text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                            <span>{t.payments.methods[p.method]}</span>
+                            {isRefund && (
+                              <span className="ml-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400">Refund</span>
+                            )}
+                            {isVoided && (
+                              <span className="ml-1.5 text-[11px] font-semibold text-slate-500 dark:text-slate-400">Voided</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-slate-500 dark:text-slate-400 hidden md:table-cell max-w-[220px] truncate">
+                            {isVoided && p.voidReason ? `Voided: ${p.voidReason}` : p.notes || '—'}
+                          </td>
+                          <td
+                            className={`px-4 py-3 text-right font-semibold tabular-nums whitespace-nowrap ${
+                              isVoided
+                                ? 'text-slate-400 line-through'
+                                : isRefund
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
                           >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                            {isRefund ? '-' : ''}
+                            {formatINR(p.amount)}
+                          </td>
+                          <td className="px-5 py-3 text-right">
+                            {!isVoided ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setVoidTarget(p);
+                                  setVoidReason('');
+                                  setVoidError('');
+                                }}
+                                title="Void transaction"
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 rounded hover:bg-red-50 dark:hover:bg-red-950/50"
+                              >
+                                <Ban className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">Void</span>
+                              </button>
+                            ) : (
+                              <span className="text-xs text-slate-400">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             )}
           </section>
+        </div>
+      )}
+
+      {/* Non-destructive Void Confirmation Modal */}
+      {voidTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Void {voidTarget.entryType === 'refund' ? 'Refund' : 'Payment'} · #{voidTarget.invoiceNumber}
+            </h3>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              This preserves the original {formatINR(voidTarget.amount)} record in your audit history as Voided and recalculates the invoice balance automatically.
+            </p>
+            {voidError && (
+              <div className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                {voidError}
+              </div>
+            )}
+            <input
+              type="text"
+              maxLength={300}
+              value={voidReason}
+              onChange={(e) => setVoidReason(e.target.value)}
+              placeholder="Reason for voiding (e.g. Duplicate entry, wrong amount)..."
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 text-sm focus:outline-none focus:border-slate-900 dark:focus:border-slate-400"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={voidBusy}
+                onClick={() => setVoidTarget(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                {t.common.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={voidBusy}
+                onClick={() => void handleConfirmVoid()}
+                className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-60"
+              >
+                {voidBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Confirm Void</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

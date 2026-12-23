@@ -55,12 +55,13 @@ import {
   recordPayment,
   removeCustomer,
   removeMaterial,
-  removePayment,
   restoreFromBackup,
   saveCustomer,
   saveMaterial,
   saveSettings,
+  setCustomerArchived,
   updateInvoiceDetails,
+  voidPayment,
   type BackupBundle,
   type CreateInvoiceInput,
 } from './services/db';
@@ -73,6 +74,7 @@ import {
   type Language,
   type Material,
   type NavPage,
+  type PaymentEntryType,
   type PaymentMethod,
   type PaymentRecord,
 } from './types';
@@ -129,6 +131,8 @@ export default function App() {
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [previewState, setPreviewState] = useState<{ invoice: Invoice; mode: 'preview' | 'whatsapp' } | null>(null);
   const [paymentModalInvoice, setPaymentModalInvoice] = useState<Invoice | null>(null);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [pendingNavPage, setPendingNavPage] = useState<NavPage | null>(null);
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
 
   const t = translations[language];
@@ -324,11 +328,26 @@ export default function App() {
     return handleSignIn();
   };
 
-  const navigate = (page: NavPage) => {
+  const performNavigate = (page: NavPage) => {
     if (page !== 'create-invoice') setEditingInvoice(null);
     if (page !== 'customers') setSelectedCustomerId(null);
+    setHasUnsavedChanges(false);
+    setPendingNavPage(null);
     setActivePage(page);
     setMobileMenuOpen(false);
+  };
+
+  const navigate = (page: NavPage) => {
+    if (page === activePage) {
+      setMobileMenuOpen(false);
+      return;
+    }
+    if (hasUnsavedChanges && (activePage === 'create-invoice' || activePage === 'settings')) {
+      setPendingNavPage(page);
+      setMobileMenuOpen(false);
+      return;
+    }
+    performNavigate(page);
   };
 
   // Action Handlers
@@ -375,8 +394,15 @@ export default function App() {
 
   const handleDeleteCustomer = async (id: string) => {
     if (!(await ensureSignedIn())) return;
+    const hasInvoices = invoices.some((i) => i.customerId === id);
     await removeCustomer(id);
-    notify('Customer deleted.');
+    notify(hasInvoices ? 'Customer archived to protect invoice history.' : 'Customer deleted.');
+  };
+
+  const handleArchiveCustomer = async (id: string, isArchived: boolean) => {
+    if (!(await ensureSignedIn())) return;
+    await setCustomerArchived(id, isArchived);
+    notify(isArchived ? 'Customer archived.' : 'Customer restored.');
   };
 
   const handleSaveMaterial = async (
@@ -406,17 +432,22 @@ export default function App() {
     paymentDate: string;
     method: PaymentMethod;
     notes: string;
+    entryType: PaymentEntryType;
+    idempotencyKey: string;
   }) => {
     if (!(await ensureSignedIn())) throw new Error('Please sign in with Google to record payments.');
     await recordPayment(payload);
-    notify(`Payment recorded for #${payload.invoice.invoiceNumber}.`);
+    notify(
+      payload.entryType === 'refund'
+        ? `Refund recorded for #${payload.invoice.invoiceNumber}.`
+        : `Payment recorded for #${payload.invoice.invoiceNumber}.`,
+    );
   };
 
-  const handleDeletePayment = async (payment: PaymentRecord) => {
+  const handleVoidPayment = async (payment: PaymentRecord, reason: string) => {
     if (!(await ensureSignedIn())) return;
-    const linked = invoices.find((i) => i.id === payment.invoiceId);
-    await removePayment(payment, linked);
-    notify('Payment deleted and balance updated.');
+    await voidPayment(payment, reason);
+    notify('Transaction voided and invoice balance updated.');
   };
 
   const handleCancelInvoice = async (invoice: Invoice, reason: string) => {
@@ -745,8 +776,10 @@ export default function App() {
               onSaveCreate={handleCreateInvoice}
               onSaveEdit={handleUpdateInvoice}
               onPreviewDraft={(draft) => setPreviewState({ invoice: draft, mode: 'preview' })}
+              onDirtyChange={setHasUnsavedChanges}
               onCancelEdit={() => {
                 setEditingInvoice(null);
+                setHasUnsavedChanges(false);
                 setActivePage('invoices');
               }}
             />
@@ -762,6 +795,7 @@ export default function App() {
               onSelectCustomer={setSelectedCustomerId}
               onSaveCustomer={handleSaveCustomer}
               onDeleteCustomer={handleDeleteCustomer}
+              onArchiveCustomer={handleArchiveCustomer}
               onPreviewInvoice={(inv) => setPreviewState({ invoice: inv, mode: 'preview' })}
               onRecordPayment={(inv) => setPaymentModalInvoice(inv)}
             />
@@ -803,7 +837,7 @@ export default function App() {
               payments={payments}
               language={language}
               onRecordPayment={(inv) => setPaymentModalInvoice(inv)}
-              onDeletePayment={handleDeletePayment}
+              onVoidPayment={handleVoidPayment}
               onPreviewInvoice={(inv, mode = 'preview') => setPreviewState({ invoice: inv, mode })}
             />
           )}
@@ -825,6 +859,7 @@ export default function App() {
               onChangeLanguage={handleLanguageChange}
               onSaveSettings={handleSaveSettings}
               onRestoreBackup={handleRestoreBackup}
+              onDirtyChange={setHasUnsavedChanges}
             />
           )}
         </main>
@@ -849,6 +884,34 @@ export default function App() {
           onSubmit={handleRecordPayment}
           onClose={() => setPaymentModalInvoice(null)}
         />
+      )}
+
+      {/* Unsaved Changes Confirmation Modal */}
+      {pendingNavPage && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 no-print">
+          <div className="w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Unsaved changes</h3>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              You have unsaved changes on this page. Leaving now will discard them.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingNavPage(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Stay
+              </button>
+              <button
+                type="button"
+                onClick={() => performNavigate(pendingNavPage)}
+                className="px-4 py-2 text-sm font-medium text-white bg-red-600 rounded-lg hover:bg-red-700"
+              >
+                Leave without saving
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Toast Notification */}

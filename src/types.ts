@@ -87,6 +87,7 @@ export interface Customer {
   totalPaid: number;
   balanceDue: number;
   invoiceCount: number;
+  isArchived?: boolean;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -146,6 +147,9 @@ export interface Invoice {
   updatedAt?: Timestamp | null;
 }
 
+export type PaymentEntryType = 'payment' | 'refund';
+export type PaymentRecordStatus = 'active' | 'voided';
+
 export interface PaymentRecord {
   id: string;
   ownerId: string;
@@ -157,6 +161,10 @@ export interface PaymentRecord {
   paymentDate: string;
   method: PaymentMethod;
   notes: string;
+  entryType?: PaymentEntryType;
+  status?: PaymentRecordStatus;
+  voidReason?: string;
+  voidedAt?: Timestamp | null;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

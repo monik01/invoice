@@ -1,7 +1,68 @@
 import type { Invoice, InvoiceLineItem, PaymentStatus } from '../types';
 
+/**
+ * Exact integer-paise arithmetic helpers to avoid IEEE-754 floating-point drift
+ * (e.g. 0.1 + 0.2 === 0.30000000000000004, 1.005 * 100 === 100.49999999999999).
+ */
+export function roundDecimal(value: number, decimals: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const factor = 10 ** decimals;
+  const sign = value < 0 ? -1 : 1;
+  const abs = Math.abs(value);
+  // Shift via exponential notation to round half-away-from-zero reliably without binary float bias.
+  const shifted = Number(`${abs}e${decimals}`);
+  if (!Number.isFinite(shifted)) {
+    return Math.round(value * factor) / factor;
+  }
+  const rounded = Math.round(shifted);
+  return sign * Number(`${rounded}e-${decimals}`);
+}
+
+export function toPaise(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const rounded = roundDecimal(value, 2);
+  const shifted = Number(`${Math.abs(rounded)}e2`);
+  const sign = rounded < 0 ? -1 : 1;
+  return sign * Math.round(shifted);
+}
+
+export function fromPaise(paise: number): number {
+  if (!Number.isFinite(paise)) return 0;
+  return roundDecimal(paise / 100, 2);
+}
+
+export function round2(n: number): number {
+  return roundDecimal(n, 2);
+}
+
+export function addMoney(a: number, b: number): number {
+  return fromPaise(toPaise(a) + toPaise(b));
+}
+
+export function subMoney(a: number, b: number): number {
+  return fromPaise(toPaise(a) - toPaise(b));
+}
+
+export function mulQtyRate(quantity: number, rate: number): number {
+  const q = Number.isFinite(quantity) ? roundDecimal(quantity, 4) : 0;
+  const r = Number.isFinite(rate) ? toPaise(rate) : 0;
+  // Scale quantity to 1e4 integer units so (qtyScaled * ratePaise) stays exact integer math.
+  const qScaled = Math.round(Number(`${Math.abs(q)}e4`)) * (q < 0 ? -1 : 1);
+  const paise = Math.round((qScaled * r) / 10000);
+  return fromPaise(paise);
+}
+
+export function percentOfMoney(amount: number, percent: number): number {
+  const basePaise = toPaise(amount);
+  const pct = Number.isFinite(percent) ? roundDecimal(percent, 4) : 0;
+  const pctScaled = Math.round(Number(`${Math.abs(pct)}e4`)) * (pct < 0 ? -1 : 1);
+  // amount * (percent / 100) => basePaise * pctScaled / 1_000_000
+  const taxPaise = Math.round((basePaise * pctScaled) / 1_000_000);
+  return fromPaise(taxPaise);
+}
+
 export function formatINR(value: number, showDecimals = false): string {
-  const safe = Number.isFinite(value) ? value : 0;
+  const safe = Number.isFinite(value) ? fromPaise(toPaise(value)) : 0;
   return new Intl.NumberFormat('en-IN', {
     style: 'currency',
     currency: 'INR',
@@ -11,7 +72,7 @@ export function formatINR(value: number, showDecimals = false): string {
 }
 
 export function formatNumberIN(value: number): string {
-  const safe = Number.isFinite(value) ? value : 0;
+  const safe = Number.isFinite(value) ? fromPaise(toPaise(value)) : 0;
   return new Intl.NumberFormat('en-IN', {
     minimumFractionDigits: 0,
     maximumFractionDigits: 2,
@@ -41,42 +102,42 @@ export function computeInvoiceTotals(params: {
   taxPercent: number;
   amountPaid: number;
 }) {
-  const subtotal = round2(
-    params.items.reduce((sum, item) => sum + (Number(item.quantity) || 0) * (Number(item.rate) || 0), 0),
-  );
-  const discount = Math.max(0, round2(Number(params.discount) || 0));
-  const additionalCharges = Math.max(0, round2(Number(params.additionalCharges) || 0));
-  const transportCharges = Math.max(0, round2(Number(params.transportCharges) || 0));
-  const taxable = Math.max(0, subtotal - discount + additionalCharges + transportCharges);
+  const subtotalPaise = params.items.reduce((sumPaise, item) => {
+    const qty = Math.max(0, Number(item.quantity) || 0);
+    const rate = Math.max(0, Number(item.rate) || 0);
+    return sumPaise + toPaise(mulQtyRate(qty, rate));
+  }, 0);
+
+  const discountPaise = Math.max(0, toPaise(Number(params.discount) || 0));
+  const additionalPaise = Math.max(0, toPaise(Number(params.additionalCharges) || 0));
+  const transportPaise = Math.max(0, toPaise(Number(params.transportCharges) || 0));
+  const taxablePaise = Math.max(0, subtotalPaise - discountPaise + additionalPaise + transportPaise);
+
   const taxPercent = Math.min(100, Math.max(0, round2(Number(params.taxPercent) || 0)));
-  const taxAmount = round2((taxable * taxPercent) / 100);
-  const grandTotal = round2(taxable + taxAmount);
-  const amountPaid = Math.max(0, round2(Number(params.amountPaid) || 0));
-  const balanceDue = Math.max(0, round2(grandTotal - amountPaid));
+  const taxPaise = toPaise(percentOfMoney(fromPaise(taxablePaise), taxPercent));
+  const grandTotalPaise = taxablePaise + taxPaise;
+  const amountPaidPaise = Math.max(0, toPaise(Number(params.amountPaid) || 0));
+  const balanceDuePaise = Math.max(0, grandTotalPaise - amountPaidPaise);
 
   let paymentStatus: PaymentStatus = 'unpaid';
-  if (grandTotal > 0 && balanceDue <= 0.01) {
+  if (grandTotalPaise > 0 && balanceDuePaise === 0) {
     paymentStatus = 'paid';
-  } else if (amountPaid > 0) {
+  } else if (amountPaidPaise > 0) {
     paymentStatus = 'partially_paid';
   }
 
   return {
-    subtotal,
-    discount,
-    additionalCharges,
-    transportCharges,
+    subtotal: fromPaise(subtotalPaise),
+    discount: fromPaise(discountPaise),
+    additionalCharges: fromPaise(additionalPaise),
+    transportCharges: fromPaise(transportPaise),
     taxPercent,
-    taxAmount,
-    grandTotal,
-    amountPaid,
-    balanceDue,
+    taxAmount: fromPaise(taxPaise),
+    grandTotal: fromPaise(grandTotalPaise),
+    amountPaid: fromPaise(amountPaidPaise),
+    balanceDue: fromPaise(balanceDuePaise),
     paymentStatus,
   };
-}
-
-export function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
 export function sanitizeIdSegment(raw: string): string {
@@ -88,9 +149,20 @@ export function sanitizeIdSegment(raw: string): string {
 }
 
 export function generateSafeId(prefix: string): string {
-  const rand = Math.random().toString(36).slice(2, 10);
+  let rand = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    rand = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  } else {
+    rand = Math.random().toString(36).slice(2, 10);
+  }
   const ts = Date.now().toString(36);
   return `${prefix}_${ts}_${rand}`.replace(/[^a-zA-Z0-9_\-]/g, '_');
+}
+
+export function generateIdempotencyKey(prefix = 'req'): string {
+  return generateSafeId(prefix).slice(0, 80);
 }
 
 export function normalizePhoneForWhatsApp(raw: string): string {

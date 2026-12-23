@@ -110,30 +110,67 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function formatFirestoreErrorMessage(error: unknown, operationType?: OperationType): string {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : '';
+  const msg = error instanceof Error ? error.message : String(error);
+
+  if (code === 'permission-denied' || msg.includes('permission-denied')) {
+    return 'Permission denied. Please sign in with a verified Google account that owns this data.';
+  }
+  if (code === 'unavailable' || code === 'deadline-exceeded' || msg.includes('offline') || msg.includes('network')) {
+    return 'Connection interrupted. Your entries are still here—check your internet and try again.';
+  }
+  if (code === 'aborted' || code === 'failed-precondition') {
+    return 'Another update changed this record at the same time. Please retry.';
+  }
+  if (code === 'resource-exhausted' || msg.toLowerCase().includes('quota')) {
+    return 'Daily database quota reached. Please try again after the quota resets.';
+  }
+  if (code === 'unauthenticated' || msg === 'AUTH_REQUIRED') {
+    return 'Please sign in with Google to save changes.';
+  }
+  if (
+    msg === 'DUPLICATE_INVOICE_NUMBER' ||
+    msg.startsWith('OVERPAYMENT:') ||
+    msg.startsWith('REFUND_EXCEEDS_PAID:') ||
+    msg.startsWith('INVOICE_CANCELLED') ||
+    msg.startsWith('PAYMENT_ALREADY_VOIDED') ||
+    msg.startsWith('PAYMENT_NOT_FOUND')
+  ) {
+    return msg;
+  }
+  return operationType
+    ? `Unable to complete ${operationType} right now. Please check your connection and try again.`
+    : 'Unable to save right now. Please try again.';
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null,
 ): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : 'unknown';
+  // Log only non-PII diagnostic metadata (never email, customer names, mobiles, or financial payloads).
+  const safeCollection = path ? path.split('/')[0] : 'unknown';
+  const safeMeta = {
+    code,
     operationType,
-    path,
+    collection: safeCollection,
+    isAuthenticated: Boolean(auth.currentUser),
+    emailVerified: Boolean(auth.currentUser?.emailVerified),
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.error('Database operation failed:', safeMeta);
+
+  const friendly = formatFirestoreErrorMessage(error, operationType);
+  const err = new Error(friendly);
+  (err as Error & { code?: string }).code = code;
+  throw err;
 }
 
 export async function testConnection(): Promise<void> {
@@ -141,7 +178,7 @@ export async function testConnection(): Promise<void> {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      console.error('Firebase connection check: client appears offline.');
     }
   }
 }

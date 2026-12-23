@@ -24,15 +24,19 @@ import {
   type Invoice,
   type InvoiceLineItem,
   type Material,
+  type PaymentEntryType,
   type PaymentMethod,
   type PaymentRecord,
 } from '../types';
 import {
   clampString,
   computeInvoiceTotals,
+  fromPaise,
   generateSafeId,
+  mulQtyRate,
   round2,
   sanitizeIdSegment,
+  toPaise,
 } from '../utils/format';
 
 function requireUid(): string {
@@ -45,6 +49,13 @@ export function buildLockId(uid: string, invoiceNumber: string): string {
   const cleaned = sanitizeIdSegment(invoiceNumber.toLowerCase());
   const base = `${uid}_${cleaned}`;
   return base.slice(0, 128);
+}
+
+function buildDeterministicDocId(prefix: string, idempotencyKey?: string): string {
+  if (!idempotencyKey) return generateSafeId(prefix);
+  const cleaned = sanitizeIdSegment(idempotencyKey);
+  if (!cleaned) return generateSafeId(prefix);
+  return `${prefix}_${cleaned}`.slice(0, 128);
 }
 
 export async function loadSettings(uid: string): Promise<BusinessSettings> {
@@ -91,34 +102,36 @@ export async function saveSettings(
     defaultTaxPercent: Math.max(0, Math.min(100, round2(Number(updates.defaultTaxPercent) || 0))),
   };
   try {
-    const snap = await getDoc(docRef);
-    if (snap.exists()) {
-      await updateDoc(docRef, {
-        businessName: cleanPayload.businessName,
-        headerMantra: cleanPayload.headerMantra,
-        businessSubtitle: cleanPayload.businessSubtitle,
-        tagline: cleanPayload.tagline,
-        mobile: cleanPayload.mobile,
-        address: cleanPayload.address,
-        gstin: cleanPayload.gstin,
-        signatureText: cleanPayload.signatureText,
-        signatureImageUrl: cleanPayload.signatureImageUrl,
-        logoLeftUrl: cleanPayload.logoLeftUrl,
-        logoRightUrl: cleanPayload.logoRightUrl,
-        invoicePrefix: cleanPayload.invoicePrefix,
-        nextInvoiceNumber: cleanPayload.nextInvoiceNumber,
-        defaultLanguage: cleanPayload.defaultLanguage,
-        defaultPaymentTerms: cleanPayload.defaultPaymentTerms,
-        defaultTaxPercent: cleanPayload.defaultTaxPercent,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(docRef, {
-        ...cleanPayload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(docRef);
+      if (snap.exists()) {
+        tx.update(docRef, {
+          businessName: cleanPayload.businessName,
+          headerMantra: cleanPayload.headerMantra,
+          businessSubtitle: cleanPayload.businessSubtitle,
+          tagline: cleanPayload.tagline,
+          mobile: cleanPayload.mobile,
+          address: cleanPayload.address,
+          gstin: cleanPayload.gstin,
+          signatureText: cleanPayload.signatureText,
+          signatureImageUrl: cleanPayload.signatureImageUrl,
+          logoLeftUrl: cleanPayload.logoLeftUrl,
+          logoRightUrl: cleanPayload.logoRightUrl,
+          invoicePrefix: cleanPayload.invoicePrefix,
+          nextInvoiceNumber: cleanPayload.nextInvoiceNumber,
+          defaultLanguage: cleanPayload.defaultLanguage,
+          defaultPaymentTerms: cleanPayload.defaultPaymentTerms,
+          defaultTaxPercent: cleanPayload.defaultTaxPercent,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(docRef, {
+          ...cleanPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -169,6 +182,7 @@ export async function saveCustomer(
         totalPaid: 0,
         balanceDue: 0,
         invoiceCount: 0,
+        isArchived: false,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -179,17 +193,46 @@ export async function saveCustomer(
   }
 }
 
-export async function removeCustomer(customerId: string): Promise<void> {
+export async function setCustomerArchived(customerId: string, isArchived: boolean): Promise<void> {
   requireUid();
   const path = `customers/${customerId}`;
   try {
+    await updateDoc(doc(db, 'customers', customerId), {
+      isArchived,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeCustomer(customerId: string): Promise<void> {
+  const uid = requireUid();
+  const path = `customers/${customerId}`;
+  try {
+    // Preserve historical integrity: archive instead of deleting if any invoice references this customer.
+    const linked = await getDocs(
+      query(
+        collection(db, 'invoices'),
+        where('ownerId', '==', uid),
+        where('customerId', '==', customerId),
+        limit(1),
+      ),
+    );
+    if (!linked.empty) {
+      await updateDoc(doc(db, 'customers', customerId), {
+        isArchived: true,
+        updatedAt: serverTimestamp(),
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'customers', customerId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
 
-// Helper to recompute customer financial aggregates from their invoices
+// Recompute customer financial aggregates strictly using exact integer-paise math.
 async function syncCustomerAggregates(uid: string, customerId: string): Promise<void> {
   try {
     const cRef = doc(db, 'customers', customerId);
@@ -203,23 +246,23 @@ async function syncCustomerAggregates(uid: string, customerId: string): Promise<
         limit(500),
       ),
     );
-    let totalPurchases = 0;
-    let totalPaid = 0;
-    let balanceDue = 0;
+    let totalPurchasesPaise = 0;
+    let totalPaidPaise = 0;
+    let balanceDuePaise = 0;
     let invoiceCount = 0;
     invSnap.forEach((s) => {
       const inv = s.data() as Invoice;
       if (inv.status === 'active') {
-        totalPurchases += Number(inv.grandTotal) || 0;
-        totalPaid += Number(inv.amountPaid) || 0;
-        balanceDue += Number(inv.balanceDue) || 0;
+        totalPurchasesPaise += toPaise(Number(inv.grandTotal) || 0);
+        totalPaidPaise += toPaise(Number(inv.amountPaid) || 0);
+        balanceDuePaise += toPaise(Number(inv.balanceDue) || 0);
         invoiceCount += 1;
       }
     });
     await updateDoc(cRef, {
-      totalPurchases: Math.max(0, round2(totalPurchases)),
-      totalPaid: Math.max(0, round2(totalPaid)),
-      balanceDue: Math.max(0, round2(balanceDue)),
+      totalPurchases: Math.max(0, fromPaise(totalPurchasesPaise)),
+      totalPaid: Math.max(0, fromPaise(totalPaidPaise)),
+      balanceDue: Math.max(0, fromPaise(balanceDuePaise)),
       invoiceCount,
       updatedAt: serverTimestamp(),
     });
@@ -311,6 +354,7 @@ export async function loadStarterMaterials(existingNames: string[]): Promise<num
 
 // Invoices
 export interface CreateInvoiceInput {
+  idempotencyKey?: string;
   invoiceNumber: string;
   invoiceNumberNumeric: number;
   customerMode: 'existing' | 'new';
@@ -335,19 +379,12 @@ export interface CreateInvoiceInput {
   initialPaymentNotes?: string;
 }
 
-export async function createInvoiceAtomic(
-  input: CreateInvoiceInput,
-  currentSettings: BusinessSettings,
-): Promise<{ invoiceId: string; customerId: string; invoice: Invoice }> {
-  const uid = requireUid();
-  const invoiceNumber = clampString(input.invoiceNumber, FIELD_LIMITS.invoiceNumber);
-  if (!invoiceNumber) throw new Error('Invoice number is required');
-
-  const sanitizedItems: InvoiceLineItem[] = input.items
+function sanitizeLineItems(items: InvoiceLineItem[]): InvoiceLineItem[] {
+  return items
     .filter((it) => it.name.trim().length > 0)
     .slice(0, FIELD_LIMITS.maxLineItems)
     .map((it) => {
-      const qty = Math.max(0, round2(Number(it.quantity) || 0));
+      const qty = Math.max(0, Number(it.quantity) || 0);
       const rate = Math.max(0, round2(Number(it.rate) || 0));
       return {
         id: it.id || generateSafeId('li'),
@@ -356,9 +393,20 @@ export async function createInvoiceAtomic(
         quantity: qty,
         unit: clampString(it.unit, FIELD_LIMITS.unit) || 'Brass',
         rate,
-        amount: round2(qty * rate),
+        amount: mulQtyRate(qty, rate),
       };
     });
+}
+
+export async function createInvoiceAtomic(
+  input: CreateInvoiceInput,
+  currentSettings: BusinessSettings,
+): Promise<{ invoiceId: string; customerId: string; invoice: Invoice }> {
+  const uid = requireUid();
+  const invoiceNumber = clampString(input.invoiceNumber, FIELD_LIMITS.invoiceNumber);
+  if (!invoiceNumber) throw new Error('Invoice number is required');
+
+  const sanitizedItems = sanitizeLineItems(input.items);
   if (sanitizedItems.length === 0) {
     throw new Error('At least one material item is required');
   }
@@ -372,14 +420,20 @@ export async function createInvoiceAtomic(
     amountPaid: input.amountPaid,
   });
 
+  if (toPaise(totals.amountPaid) > toPaise(totals.grandTotal)) {
+    throw new Error('OVERPAYMENT: Initial amount paid cannot exceed the invoice grand total.');
+  }
+
   const lockId = buildLockId(uid, invoiceNumber);
   const lockRef = doc(db, 'invoiceNumbers', lockId);
-  const invoiceId = generateSafeId('inv');
+  const invoiceId = buildDeterministicDocId('inv', input.idempotencyKey);
   const invoiceRef = doc(db, 'invoices', invoiceId);
+  const initialPayId = buildDeterministicDocId('pay_init', input.idempotencyKey || invoiceId);
+  const initialPayRef = doc(db, 'payments', initialPayId);
   const customerId =
     input.customerMode === 'existing' && input.customerId
       ? input.customerId
-      : generateSafeId('cust');
+      : buildDeterministicDocId('cust', input.idempotencyKey);
   const customerRef = doc(db, 'customers', customerId);
   const settingsRef = doc(db, 'users', uid);
 
@@ -414,7 +468,15 @@ export async function createInvoiceAtomic(
   };
 
   try {
+    let wasDuplicateRetry = false;
     await runTransaction(db, async (tx) => {
+      // Idempotency check: if this exact submission key already saved the invoice, return cleanly.
+      const existingInvSnap = await tx.get(invoiceRef);
+      if (existingInvSnap.exists()) {
+        wasDuplicateRetry = true;
+        return;
+      }
+
       const lockSnap = await tx.get(lockRef);
       if (lockSnap.exists()) {
         throw new Error('DUPLICATE_INVOICE_NUMBER');
@@ -430,11 +492,21 @@ export async function createInvoiceAtomic(
           address: invoiceData.customerAddress,
           villageOrCity: invoiceData.customerVillage,
           gstin: invoiceData.customerGstin,
-          totalPurchases: 0,
-          totalPaid: 0,
-          balanceDue: 0,
-          invoiceCount: 0,
+          totalPurchases: totals.grandTotal,
+          totalPaid: totals.amountPaid,
+          balanceDue: totals.balanceDue,
+          invoiceCount: 1,
+          isArchived: false,
           createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const liveCust = custSnap.data() as Partial<Customer>;
+        tx.update(customerRef, {
+          totalPurchases: fromPaise(toPaise(Number(liveCust.totalPurchases) || 0) + toPaise(totals.grandTotal)),
+          totalPaid: fromPaise(toPaise(Number(liveCust.totalPaid) || 0) + toPaise(totals.amountPaid)),
+          balanceDue: fromPaise(toPaise(Number(liveCust.balanceDue) || 0) + toPaise(totals.balanceDue)),
+          invoiceCount: (Number(liveCust.invoiceCount) || 0) + 1,
           updatedAt: serverTimestamp(),
         });
       }
@@ -452,9 +524,8 @@ export async function createInvoiceAtomic(
         updatedAt: serverTimestamp(),
       });
 
-      if (totals.amountPaid > 0) {
-        const payId = generateSafeId('pay');
-        tx.set(doc(db, 'payments', payId), {
+      if (toPaise(totals.amountPaid) > 0) {
+        tx.set(initialPayRef, {
           ownerId: uid,
           invoiceId,
           invoiceNumber,
@@ -464,15 +535,18 @@ export async function createInvoiceAtomic(
           paymentDate: invoiceData.invoiceDate,
           method: input.initialPaymentMethod || 'cash',
           notes: clampString(input.initialPaymentNotes || 'Initial payment on invoice', FIELD_LIMITS.notes),
+          entryType: 'payment',
+          status: 'active',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
 
-      const nextNum = Math.max(
-        (currentSettings.nextInvoiceNumber || 1) + (input.invoiceNumberNumeric >= (currentSettings.nextInvoiceNumber || 1) ? 1 : 0),
-        input.invoiceNumberNumeric + 1,
-      );
+      // Compute nextInvoiceNumber strictly from live DB state read inside this transaction.
+      const liveNext = settingsSnap.exists()
+        ? Math.max(1, Math.floor(Number(settingsSnap.data().nextInvoiceNumber) || 1))
+        : Math.max(1, Math.floor(Number(currentSettings.nextInvoiceNumber) || 1));
+      const nextNum = Math.max(liveNext, invoiceData.invoiceNumberNumeric + 1);
 
       if (settingsSnap.exists()) {
         tx.update(settingsRef, {
@@ -491,14 +565,16 @@ export async function createInvoiceAtomic(
       }
     });
 
-    await syncCustomerAggregates(uid, customerId);
+    if (!wasDuplicateRetry) {
+      await syncCustomerAggregates(uid, customerId);
+    }
     return {
       invoiceId,
       customerId,
       invoice: { id: invoiceId, ...invoiceData },
     };
   } catch (err) {
-    if (err instanceof Error && err.message === 'DUPLICATE_INVOICE_NUMBER') {
+    if (err instanceof Error && (err.message === 'DUPLICATE_INVOICE_NUMBER' || err.message.startsWith('OVERPAYMENT:'))) {
       throw err;
     }
     handleFirestoreError(err, OperationType.WRITE, `invoices/${invoiceId}`);
@@ -510,79 +586,92 @@ export async function updateInvoiceDetails(
   input: Omit<CreateInvoiceInput, 'invoiceNumber' | 'invoiceNumberNumeric' | 'customerMode' | 'amountPaid'>,
 ): Promise<void> {
   const uid = requireUid();
-  const sanitizedItems: InvoiceLineItem[] = input.items
-    .filter((it) => it.name.trim().length > 0)
-    .slice(0, FIELD_LIMITS.maxLineItems)
-    .map((it) => {
-      const qty = Math.max(0, round2(Number(it.quantity) || 0));
-      const rate = Math.max(0, round2(Number(it.rate) || 0));
-      return {
-        id: it.id || generateSafeId('li'),
-        ...(it.materialId ? { materialId: it.materialId } : {}),
-        name: clampString(it.name, FIELD_LIMITS.materialName),
-        quantity: qty,
-        unit: clampString(it.unit, FIELD_LIMITS.unit) || 'Brass',
-        rate,
-        amount: round2(qty * rate),
-      };
-    });
+  const sanitizedItems = sanitizeLineItems(input.items);
   if (sanitizedItems.length === 0) {
     throw new Error('At least one material item is required');
   }
 
-  const totals = computeInvoiceTotals({
-    items: sanitizedItems,
-    discount: input.discount,
-    additionalCharges: input.additionalCharges,
-    transportCharges: input.transportCharges,
-    taxPercent: input.taxPercent,
-    amountPaid: existingInvoice.amountPaid,
-  });
-
+  const invRef = doc(db, 'invoices', existingInvoice.id);
   const nextCustomerId = input.customerId || existingInvoice.customerId;
+  let oldCustomerId = existingInvoice.customerId;
+
   try {
-    await updateDoc(doc(db, 'invoices', existingInvoice.id), {
-      customerId: nextCustomerId,
-      customerName: clampString(input.customerName, FIELD_LIMITS.businessName),
-      customerMobile: clampString(input.customerMobile, FIELD_LIMITS.mobile),
-      customerAddress: clampString(input.customerAddress, FIELD_LIMITS.address),
-      customerVillage: clampString(input.customerVillage, FIELD_LIMITS.villageOrCity),
-      customerGstin: clampString(input.customerGstin, FIELD_LIMITS.gstin),
-      invoiceDate: clampString(input.invoiceDate, 20),
-      deliveryDate: clampString(input.deliveryDate, 20),
-      deliveryLocation: clampString(input.deliveryLocation, FIELD_LIMITS.deliveryLocation),
-      vehicleNumber: clampString(input.vehicleNumber, FIELD_LIMITS.vehicleNumber),
-      description: clampString(input.description, FIELD_LIMITS.description),
-      items: sanitizedItems,
-      subtotal: totals.subtotal,
-      discount: totals.discount,
-      additionalCharges: totals.additionalCharges,
-      transportCharges: totals.transportCharges,
-      taxPercent: totals.taxPercent,
-      taxAmount: totals.taxAmount,
-      grandTotal: totals.grandTotal,
-      balanceDue: totals.balanceDue,
-      paymentStatus: totals.paymentStatus,
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const liveSnap = await tx.get(invRef);
+      if (!liveSnap.exists()) {
+        throw new Error('Invoice record no longer exists.');
+      }
+      const liveInv = liveSnap.data() as Invoice;
+      if (liveInv.status === 'cancelled') {
+        throw new Error('INVOICE_CANCELLED: Cancelled invoices cannot be edited.');
+      }
+      oldCustomerId = liveInv.customerId;
+
+      // Recompute totals strictly against live amountPaid so concurrent payments are never overwritten.
+      const totals = computeInvoiceTotals({
+        items: sanitizedItems,
+        discount: input.discount,
+        additionalCharges: input.additionalCharges,
+        transportCharges: input.transportCharges,
+        taxPercent: input.taxPercent,
+        amountPaid: Number(liveInv.amountPaid) || 0,
+      });
+
+      tx.update(invRef, {
+        customerId: nextCustomerId,
+        customerName: clampString(input.customerName, FIELD_LIMITS.businessName),
+        customerMobile: clampString(input.customerMobile, FIELD_LIMITS.mobile),
+        customerAddress: clampString(input.customerAddress, FIELD_LIMITS.address),
+        customerVillage: clampString(input.customerVillage, FIELD_LIMITS.villageOrCity),
+        customerGstin: clampString(input.customerGstin, FIELD_LIMITS.gstin),
+        invoiceDate: clampString(input.invoiceDate, 20),
+        deliveryDate: clampString(input.deliveryDate, 20),
+        deliveryLocation: clampString(input.deliveryLocation, FIELD_LIMITS.deliveryLocation),
+        vehicleNumber: clampString(input.vehicleNumber, FIELD_LIMITS.vehicleNumber),
+        description: clampString(input.description, FIELD_LIMITS.description),
+        items: sanitizedItems,
+        subtotal: totals.subtotal,
+        discount: totals.discount,
+        additionalCharges: totals.additionalCharges,
+        transportCharges: totals.transportCharges,
+        taxPercent: totals.taxPercent,
+        taxAmount: totals.taxAmount,
+        grandTotal: totals.grandTotal,
+        balanceDue: totals.balanceDue,
+        paymentStatus: totals.paymentStatus,
+        updatedAt: serverTimestamp(),
+      });
     });
-    await syncCustomerAggregates(uid, existingInvoice.customerId);
-    if (nextCustomerId !== existingInvoice.customerId) {
+
+    await syncCustomerAggregates(uid, oldCustomerId);
+    if (nextCustomerId !== oldCustomerId) {
       await syncCustomerAggregates(uid, nextCustomerId);
     }
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith('INVOICE_CANCELLED')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `invoices/${existingInvoice.id}`);
   }
 }
 
 export async function cancelInvoiceRecord(invoice: Invoice, reason: string): Promise<void> {
   const uid = requireUid();
+  const invRef = doc(db, 'invoices', invoice.id);
   try {
-    await updateDoc(doc(db, 'invoices', invoice.id), {
-      status: 'cancelled',
-      paymentStatus: 'cancelled',
-      cancelReason: clampString(reason || 'Cancelled by user', FIELD_LIMITS.cancelReason),
-      balanceDue: 0,
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const liveSnap = await tx.get(invRef);
+      if (!liveSnap.exists()) return;
+      const liveInv = liveSnap.data() as Invoice;
+      if (liveInv.status === 'cancelled') return;
+
+      tx.update(invRef, {
+        status: 'cancelled',
+        paymentStatus: 'cancelled',
+        cancelReason: clampString(reason || 'Cancelled by user', FIELD_LIMITS.cancelReason),
+        balanceDue: 0,
+        updatedAt: serverTimestamp(),
+      });
     });
     await syncCustomerAggregates(uid, invoice.customerId);
   } catch (err) {
@@ -590,77 +679,202 @@ export async function cancelInvoiceRecord(invoice: Invoice, reason: string): Pro
   }
 }
 
-// Payments
+// Payments (Atomic, Idempotent, Non-Destructive Audit Trail)
 export async function recordPayment(params: {
   invoice: Invoice;
   amount: number;
   paymentDate: string;
   method: PaymentMethod;
   notes: string;
+  entryType?: PaymentEntryType;
+  idempotencyKey?: string;
 }): Promise<string> {
   const uid = requireUid();
+  const entryType: PaymentEntryType = params.entryType === 'refund' ? 'refund' : 'payment';
   const amount = round2(Number(params.amount) || 0);
-  if (amount <= 0) throw new Error('Payment amount must be greater than zero');
-  const payId = generateSafeId('pay');
-  const newPaid = round2((Number(params.invoice.amountPaid) || 0) + amount);
-  const newBalance = Math.max(0, round2((Number(params.invoice.grandTotal) || 0) - newPaid));
-  const paymentStatus = newBalance <= 0.01 ? 'paid' : 'partially_paid';
+  const amountPaise = toPaise(amount);
+  if (amountPaise <= 0) throw new Error('Payment amount must be greater than zero');
+
+  const payId = buildDeterministicDocId(entryType === 'refund' ? 'ref' : 'pay', params.idempotencyKey);
+  const payRef = doc(db, 'payments', payId);
+  const invRef = doc(db, 'invoices', params.invoice.id);
+  const custRef = doc(db, 'customers', params.invoice.customerId);
 
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'payments', payId), {
-      ownerId: uid,
-      invoiceId: params.invoice.id,
-      invoiceNumber: params.invoice.invoiceNumber,
-      customerId: params.invoice.customerId,
-      customerName: params.invoice.customerName,
-      amount,
-      paymentDate: clampString(params.paymentDate, 20),
-      method: params.method,
-      notes: clampString(params.notes, FIELD_LIMITS.notes),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    let wasDuplicateRetry = false;
+    await runTransaction(db, async (tx) => {
+      // Idempotency guard: safe against double-clicks and network retries.
+      const existingPaySnap = await tx.get(payRef);
+      if (existingPaySnap.exists()) {
+        wasDuplicateRetry = true;
+        return;
+      }
+
+      const liveInvSnap = await tx.get(invRef);
+      if (!liveInvSnap.exists()) {
+        throw new Error('Invoice not found.');
+      }
+      const liveInv = liveInvSnap.data() as Invoice;
+      if (liveInv.status === 'cancelled' && entryType === 'payment') {
+        throw new Error('INVOICE_CANCELLED: Cannot record payment on a cancelled invoice.');
+      }
+
+      const grandTotalPaise = toPaise(Number(liveInv.grandTotal) || 0);
+      const livePaidPaise = toPaise(Number(liveInv.amountPaid) || 0);
+      const liveBalancePaise = Math.max(0, grandTotalPaise - livePaidPaise);
+
+      let nextPaidPaise = livePaidPaise;
+      if (entryType === 'payment') {
+        if (amountPaise > liveBalancePaise) {
+          throw new Error(
+            `OVERPAYMENT: Amount exceeds live balance due (₹${fromPaise(liveBalancePaise).toLocaleString('en-IN')}).`,
+          );
+        }
+        nextPaidPaise = livePaidPaise + amountPaise;
+      } else {
+        if (amountPaise > livePaidPaise) {
+          throw new Error(
+            `REFUND_EXCEEDS_PAID: Refund exceeds total paid (₹${fromPaise(livePaidPaise).toLocaleString('en-IN')}).`,
+          );
+        }
+        nextPaidPaise = Math.max(0, livePaidPaise - amountPaise);
+      }
+
+      const nextBalancePaise = liveInv.status === 'cancelled' ? 0 : Math.max(0, grandTotalPaise - nextPaidPaise);
+      const nextStatus =
+        liveInv.status === 'cancelled'
+          ? 'cancelled'
+          : grandTotalPaise > 0 && nextBalancePaise === 0
+            ? 'paid'
+            : nextPaidPaise > 0
+              ? 'partially_paid'
+              : 'unpaid';
+
+      const custSnap = await tx.get(custRef);
+
+      tx.set(payRef, {
+        ownerId: uid,
+        invoiceId: params.invoice.id,
+        invoiceNumber: liveInv.invoiceNumber,
+        customerId: liveInv.customerId,
+        customerName: liveInv.customerName,
+        amount: fromPaise(amountPaise),
+        paymentDate: clampString(params.paymentDate, 20),
+        method: params.method,
+        notes: clampString(
+          params.notes || (entryType === 'refund' ? 'Refund recorded' : ''),
+          FIELD_LIMITS.notes,
+        ),
+        entryType,
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.update(invRef, {
+        amountPaid: fromPaise(nextPaidPaise),
+        balanceDue: fromPaise(nextBalancePaise),
+        paymentStatus: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (custSnap.exists() && liveInv.status === 'active') {
+        const liveCust = custSnap.data() as Partial<Customer>;
+        const deltaPaidPaise = entryType === 'payment' ? amountPaise : -amountPaise;
+        tx.update(custRef, {
+          totalPaid: Math.max(0, fromPaise(toPaise(Number(liveCust.totalPaid) || 0) + deltaPaidPaise)),
+          balanceDue: Math.max(0, fromPaise(toPaise(Number(liveCust.balanceDue) || 0) - deltaPaidPaise)),
+          updatedAt: serverTimestamp(),
+        });
+      }
     });
-    batch.update(doc(db, 'invoices', params.invoice.id), {
-      amountPaid: newPaid,
-      balanceDue: newBalance,
-      paymentStatus,
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-    await syncCustomerAggregates(uid, params.invoice.customerId);
+
+    if (!wasDuplicateRetry) {
+      await syncCustomerAggregates(uid, params.invoice.customerId);
+    }
     return payId;
   } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.startsWith('OVERPAYMENT:') ||
+        err.message.startsWith('REFUND_EXCEEDS_PAID:') ||
+        err.message.startsWith('INVOICE_CANCELLED'))
+    ) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `payments/${payId}`);
   }
 }
 
-export async function removePayment(payment: PaymentRecord, invoice: Invoice | undefined): Promise<void> {
+/**
+ * Non-destructive payment reversal: marks the payment record as `voided` with a reason
+ * and timestamp while atomically recalculating the linked invoice balance.
+ * Historical payment documents are never hard-deleted.
+ */
+export async function voidPayment(payment: PaymentRecord, reason: string): Promise<void> {
   const uid = requireUid();
+  const payRef = doc(db, 'payments', payment.id);
+  const invRef = doc(db, 'invoices', payment.invoiceId);
   try {
-    const batch = writeBatch(db);
-    batch.delete(doc(db, 'payments', payment.id));
-    if (invoice && invoice.status === 'active') {
-      const nextPaid = Math.max(0, round2((Number(invoice.amountPaid) || 0) - (Number(payment.amount) || 0)));
-      const nextBalance = Math.max(0, round2((Number(invoice.grandTotal) || 0) - nextPaid));
-      const nextStatus =
-        nextBalance <= 0.01 && invoice.grandTotal > 0
-          ? 'paid'
-          : nextPaid > 0
-            ? 'partially_paid'
-            : 'unpaid';
-      batch.update(doc(db, 'invoices', invoice.id), {
-        amountPaid: nextPaid,
-        balanceDue: nextBalance,
-        paymentStatus: nextStatus,
+    await runTransaction(db, async (tx) => {
+      const paySnap = await tx.get(payRef);
+      if (!paySnap.exists()) {
+        throw new Error('PAYMENT_NOT_FOUND: Payment record not found.');
+      }
+      const livePay = paySnap.data() as PaymentRecord;
+      if (livePay.status === 'voided') {
+        throw new Error('PAYMENT_ALREADY_VOIDED: This payment has already been voided.');
+      }
+
+      const invSnap = await tx.get(invRef);
+      tx.update(payRef, {
+        status: 'voided',
+        voidReason: clampString(reason || 'Voided by user', FIELD_LIMITS.notes),
+        voidedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    }
-    await batch.commit();
+
+      if (invSnap.exists()) {
+        const liveInv = invSnap.data() as Invoice;
+        if (liveInv.status === 'active') {
+          const grandTotalPaise = toPaise(Number(liveInv.grandTotal) || 0);
+          const livePaidPaise = toPaise(Number(liveInv.amountPaid) || 0);
+          const payAmountPaise = toPaise(Number(livePay.amount) || 0);
+          const isRefund = livePay.entryType === 'refund';
+          const nextPaidPaise = Math.max(0, isRefund ? livePaidPaise + payAmountPaise : livePaidPaise - payAmountPaise);
+          const nextBalancePaise = Math.max(0, grandTotalPaise - nextPaidPaise);
+          const nextStatus =
+            grandTotalPaise > 0 && nextBalancePaise === 0
+              ? 'paid'
+              : nextPaidPaise > 0
+                ? 'partially_paid'
+                : 'unpaid';
+
+          tx.update(invRef, {
+            amountPaid: fromPaise(nextPaidPaise),
+            balanceDue: fromPaise(nextBalancePaise),
+            paymentStatus: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    });
+
     await syncCustomerAggregates(uid, payment.customerId);
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `payments/${payment.id}`);
+    if (
+      err instanceof Error &&
+      (err.message.startsWith('PAYMENT_NOT_FOUND') || err.message.startsWith('PAYMENT_ALREADY_VOIDED'))
+    ) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.UPDATE, `payments/${payment.id}`);
   }
+}
+
+// Legacy alias kept for compatibility — routes to non-destructive voidPayment.
+export async function removePayment(payment: PaymentRecord, _invoice?: Invoice): Promise<void> {
+  return voidPayment(payment, 'Reversed by user');
 }
 
 // Backup & Restore
@@ -701,6 +915,7 @@ export async function restoreFromBackup(bundle: BackupBundle): Promise<void> {
           totalPaid: Math.max(0, round2(Number(c.totalPaid) || 0)),
           balanceDue: Math.max(0, round2(Number(c.balanceDue) || 0)),
           invoiceCount: Math.max(0, Math.floor(Number(c.invoiceCount) || 0)),
+          isArchived: Boolean(c.isArchived),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         }),
@@ -787,6 +1002,10 @@ export async function restoreFromBackup(bundle: BackupBundle): Promise<void> {
           paymentDate: clampString(p.paymentDate, 20),
           method: p.method || 'cash',
           notes: clampString(p.notes, FIELD_LIMITS.notes),
+          entryType: p.entryType === 'refund' ? 'refund' : 'payment',
+          status: p.status === 'voided' ? 'voided' : 'active',
+          ...(p.voidReason ? { voidReason: clampString(p.voidReason, FIELD_LIMITS.notes) } : {}),
+          ...(p.status === 'voided' ? { voidedAt: serverTimestamp() } : {}),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         }),

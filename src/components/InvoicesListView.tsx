@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { translations } from '../i18n';
 import type { Customer, Invoice, Language, PaymentStatus } from '../types';
-import { formatDateDisplay, formatINR } from '../utils/format';
+import { formatDateDisplay, formatINR, toPaise } from '../utils/format';
 
 interface InvoicesListViewProps {
   invoices: Invoice[];
@@ -39,9 +39,21 @@ export const InvoicesListView: React.FC<InvoicesListViewProps> = ({
   const [customerFilter, setCustomerFilter] = useState('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const [sortBy, setSortBy] = useState<'date_desc' | 'date_asc' | 'number_desc' | 'total_desc' | 'balance_desc'>('date_desc');
   const [cancelTarget, setCancelTarget] = useState<Invoice | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const hasFilters = Boolean(search || statusFilter !== 'all' || customerFilter !== 'all' || fromDate || toDate || sortBy !== 'date_desc');
+
+  const clearFilters = () => {
+    setSearch('');
+    setStatusFilter('all');
+    setCustomerFilter('all');
+    setFromDate('');
+    setToDate('');
+    setSortBy('date_desc');
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -60,8 +72,22 @@ export const InvoicesListView: React.FC<InvoicesListViewProps> = ({
         }
         return true;
       })
-      .sort((a, b) => (b.invoiceDate || '').localeCompare(a.invoiceDate || '') || b.invoiceNumberNumeric - a.invoiceNumberNumeric);
-  }, [invoices, search, statusFilter, customerFilter, fromDate, toDate]);
+      .sort((a, b) => {
+        switch (sortBy) {
+          case 'date_asc':
+            return (a.invoiceDate || '').localeCompare(b.invoiceDate || '') || a.invoiceNumberNumeric - b.invoiceNumberNumeric;
+          case 'number_desc':
+            return b.invoiceNumberNumeric - a.invoiceNumberNumeric;
+          case 'total_desc':
+            return toPaise(b.grandTotal) - toPaise(a.grandTotal);
+          case 'balance_desc':
+            return toPaise(b.balanceDue) - toPaise(a.balanceDue);
+          case 'date_desc':
+          default:
+            return (b.invoiceDate || '').localeCompare(a.invoiceDate || '') || b.invoiceNumberNumeric - a.invoiceNumberNumeric;
+        }
+      });
+  }, [invoices, search, statusFilter, customerFilter, fromDate, toDate, sortBy]);
 
   const statusTextClass = (s: PaymentStatus) => {
     if (s === 'paid') return 'text-emerald-700 dark:text-emerald-400';
@@ -147,6 +173,32 @@ export const InvoicesListView: React.FC<InvoicesListViewProps> = ({
             onChange={(e) => setToDate(e.target.value)}
             className="w-1/2 rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-2 text-xs focus:outline-none focus:border-slate-900 dark:focus:border-slate-400"
           />
+        </div>
+
+        <div className="sm:col-span-2 lg:col-span-5 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-slate-500 dark:text-slate-400">Sort:</span>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs focus:outline-none focus:border-slate-900 dark:focus:border-slate-400"
+            >
+              <option value="date_desc">Date (Newest first)</option>
+              <option value="date_asc">Date (Oldest first)</option>
+              <option value="number_desc">Invoice No. (Highest)</option>
+              <option value="total_desc">Total Amount (Highest)</option>
+              <option value="balance_desc">Balance Due (Highest)</option>
+            </select>
+          </div>
+          {hasFilters && (
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white underline underline-offset-2"
+            >
+              Clear filters
+            </button>
+          )}
         </div>
       </div>
 

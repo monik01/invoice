@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, Eye, Loader2, Pencil, Plus, Search, Trash2, Wallet, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, Eye, Loader2, Pencil, Plus, Search, Trash2, Wallet, X } from 'lucide-react';
 import { translations } from '../i18n';
 import type { Customer, Invoice, Language, PaymentRecord } from '../types';
-import { formatDateDisplay, formatINR } from '../utils/format';
+import { formatDateDisplay, formatINR, fromPaise, toPaise } from '../utils/format';
 
 interface CustomersViewProps {
   customers: Customer[];
@@ -16,6 +16,7 @@ interface CustomersViewProps {
     existingId?: string,
   ) => Promise<void>;
   onDeleteCustomer: (id: string) => Promise<void>;
+  onArchiveCustomer: (id: string, isArchived: boolean) => Promise<void>;
   onPreviewInvoice: (invoice: Invoice) => void;
   onRecordPayment: (invoice: Invoice) => void;
 }
@@ -29,11 +30,15 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   onSelectCustomer,
   onSaveCustomer,
   onDeleteCustomer,
+  onArchiveCustomer,
   onPreviewInvoice,
   onRecordPayment,
 }) => {
   const t = translations[language];
   const [search, setSearch] = useState('');
+  const [balanceFilter, setBalanceFilter] = useState<'all' | 'due' | 'settled'>('all');
+  const [sortBy, setSortBy] = useState<'name' | 'due_desc' | 'purchases_desc'>('name');
+  const [showArchived, setShowArchived] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Customer | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
@@ -46,16 +51,48 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [gstin, setGstin] = useState('');
   const [formError, setFormError] = useState('');
 
+  const customerTotalsMap = useMemo(() => {
+    const map = new Map<string, { purchasesPaise: number; paidPaise: number; duePaise: number; invCount: number }>();
+    for (const inv of invoices) {
+      const cur = map.get(inv.customerId) || { purchasesPaise: 0, paidPaise: 0, duePaise: 0, invCount: 0 };
+      cur.invCount += 1;
+      if (inv.status === 'active') {
+        cur.purchasesPaise += toPaise(inv.grandTotal);
+        cur.paidPaise += toPaise(inv.amountPaid);
+        cur.duePaise += toPaise(inv.balanceDue);
+      }
+      map.set(inv.customerId, cur);
+    }
+    return map;
+  }, [invoices]);
+
+  const archivedCount = useMemo(() => customers.filter((c) => c.isArchived).length, [customers]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return customers;
-    return customers.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) ||
-        c.mobile.toLowerCase().includes(q) ||
-        c.villageOrCity.toLowerCase().includes(q),
-    );
-  }, [customers, search]);
+    return customers
+      .filter((c) => {
+        if (!showArchived && c.isArchived) return false;
+        const stats = customerTotalsMap.get(c.id);
+        const duePaise = stats?.duePaise ?? 0;
+        if (balanceFilter === 'due' && duePaise <= 0) return false;
+        if (balanceFilter === 'settled' && duePaise > 0) return false;
+        if (!q) return true;
+        return (
+          c.name.toLowerCase().includes(q) ||
+          c.mobile.toLowerCase().includes(q) ||
+          c.villageOrCity.toLowerCase().includes(q) ||
+          c.gstin.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const sa = customerTotalsMap.get(a.id);
+        const sb = customerTotalsMap.get(b.id);
+        if (sortBy === 'due_desc') return (sb?.duePaise ?? 0) - (sa?.duePaise ?? 0);
+        if (sortBy === 'purchases_desc') return (sb?.purchasesPaise ?? 0) - (sa?.purchasesPaise ?? 0);
+        return a.name.localeCompare(b.name);
+      });
+  }, [customers, search, balanceFilter, sortBy, showArchived, customerTotalsMap]);
 
   const selected = useMemo(
     () => customers.find((c) => c.id === selectedCustomerId) || null,
@@ -117,10 +154,10 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   if (selected) {
     const custInvoices = invoices.filter((i) => i.customerId === selected.id);
     const custPayments = payments.filter((p) => p.customerId === selected.id);
-    const activeInv = custInvoices.filter((i) => i.status === 'active');
-    const totalPurchases = activeInv.reduce((s, i) => s + i.grandTotal, 0);
-    const totalPaid = activeInv.reduce((s, i) => s + i.amountPaid, 0);
-    const totalDue = activeInv.reduce((s, i) => s + i.balanceDue, 0);
+    const stats = customerTotalsMap.get(selected.id);
+    const totalPurchases = fromPaise(stats?.purchasesPaise ?? 0);
+    const totalPaid = fromPaise(stats?.paidPaise ?? 0);
+    const totalDue = fromPaise(stats?.duePaise ?? 0);
 
     return (
       <div className="space-y-6">
@@ -144,11 +181,19 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => void onArchiveCustomer(selected.id, !selected.isArchived)}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              {selected.isArchived ? <ArchiveRestore className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
+              <span>{selected.isArchived ? 'Restore' : 'Archive'}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setDeleteTarget(selected)}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-400 bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/50"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>{t.common.delete}</span>
+              <span>{custInvoices.length > 0 ? 'Archive' : t.common.delete}</span>
             </button>
           </div>
         </div>
@@ -290,15 +335,50 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
         </button>
       </div>
 
-      <div className="relative max-w-md">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder={t.customers.searchPlaceholder}
-          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-3 py-2 text-sm focus:outline-none focus:border-slate-900 dark:focus:border-slate-400"
-        />
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center gap-3">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={t.customers.searchPlaceholder}
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-3 py-2 text-sm focus:outline-none focus:border-slate-900 dark:focus:border-slate-400"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={balanceFilter}
+            onChange={(e) => setBalanceFilter(e.target.value as typeof balanceFilter)}
+            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs focus:outline-none focus:border-slate-900 dark:focus:border-slate-400"
+          >
+            <option value="all">All balances</option>
+            <option value="due">With balance due</option>
+            <option value="settled">Settled</option>
+          </select>
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs focus:outline-none focus:border-slate-900 dark:focus:border-slate-400"
+          >
+            <option value="name">Sort: Name (A–Z)</option>
+            <option value="due_desc">Sort: Highest Due</option>
+            <option value="purchases_desc">Sort: Highest Purchases</option>
+          </select>
+          {archivedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                showArchived
+                  ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                  : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700'
+              }`}
+            >
+              {showArchived ? 'Hide archived' : `Archived (${archivedCount})`}
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
@@ -319,11 +399,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filtered.map((c) => {
-                  const invs = invoices.filter((i) => i.customerId === c.id && i.status === 'active');
-                  const purchases = invs.reduce((s, i) => s + i.grandTotal, 0);
-                  const due = invs.reduce((s, i) => s + i.balanceDue, 0);
+                  const stats = customerTotalsMap.get(c.id);
+                  const purchases = fromPaise(stats?.purchasesPaise ?? 0);
+                  const due = fromPaise(stats?.duePaise ?? 0);
                   return (
-                    <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/60 transition-colors">
+                    <tr key={c.id} className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/60 transition-colors ${c.isArchived ? 'opacity-60' : ''}`}>
                       <td className="px-5 py-3">
                         <button
                           type="button"
@@ -331,6 +411,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                           className="font-medium text-slate-900 dark:text-slate-100 hover:underline text-left"
                         >
                           {c.name}
+                          {c.isArchived && <span className="ml-1.5 text-[11px] font-normal text-slate-500">(Archived)</span>}
                         </button>
                       </td>
                       <td className="px-4 py-3 text-slate-600 dark:text-slate-400 tabular-nums hidden sm:table-cell">
@@ -430,18 +511,22 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
+      {/* Archive / Delete Confirmation Modal */}
       {deleteTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">{deleteTarget.name}</h3>
-            <p className="text-sm text-slate-600 dark:text-slate-400">{t.customers.deleteConfirm}</p>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              {(customerTotalsMap.get(deleteTarget.id)?.invCount ?? 0) > 0
+                ? 'This customer has existing invoices, so they will be archived instead of permanently deleted to protect your billing history.'
+                : t.customers.deleteConfirm}
+            </p>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setDeleteTarget(null)} className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800">
                 {t.common.cancel}
               </button>
               <button type="button" disabled={saving} onClick={() => void handleConfirmDelete()} className="px-4 py-2 text-sm font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-60">
-                {t.common.delete}
+                {(customerTotalsMap.get(deleteTarget.id)?.invCount ?? 0) > 0 ? 'Archive Customer' : t.common.delete}
               </button>
             </div>
           </div>
